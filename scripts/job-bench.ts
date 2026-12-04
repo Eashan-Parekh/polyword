@@ -1,20 +1,28 @@
-/** Runs MOCK jobs (no solving) over a maximum-size session and reports the cost. */
+/**
+ * Runs real solver jobs in sandboxed workers over one large session and reports
+ * the cost. Usage: node scripts/job-bench.ts [boards] [strategy] [workers]
+ * (defaults: the maximum, entropy, 2 workers as the server uses).
+ */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { GameService } from '../src/engine/gameService.ts';
 import { loadDictionary } from '../src/engine/loadDictionary.ts';
 import { JobManager } from '../src/jobs/manager.ts';
+import { isStrategyName } from '../src/shared/jobs.ts';
 
 const dictionary = loadDictionary();
 const service = new GameService(dictionary);
-const manager = new JobManager(service, dictionary.words, { maxRunning: 4 });
-const boards = (await service.getRules()).maxBoards;
+const boards = Number(process.argv[2] ?? (await service.getRules()).maxBoards);
+const strategy = process.argv[3] ?? 'entropy';
+const workers = Number(process.argv[4] ?? 2);
+assert.ok(isStrategyName(strategy), 'unknown strategy');
+const manager = new JobManager(service, dictionary, { maxRunning: workers });
 const { sessionId } = await service.createSession({ boardCount: boards });
-const quarter = Math.ceil(boards / 4);
+const share = Math.ceil(boards / workers);
 
 const jobs = [];
-for (let i = 0; i < 4; i++) {
-  const job = await manager.createJob(sessionId, { boards: { range: { first: i * quarter, count: quarter } }, delayMs: 0, batchSize: 500 });
+for (let i = 0; i < workers; i++) {
+  const job = await manager.createJob(sessionId, { boards: { range: { first: i * share, count: share } }, delayMs: 0, batchSize: 500, strategy });
   jobs.push(job.jobId);
 }
 const start = performance.now();
@@ -49,6 +57,11 @@ const done = (await manager.listJobs(sessionId)).jobs;
 assert.ok(done.every((j) => j.state === 'completed'), JSON.stringify(done));
 assert.equal(summary.active, 0);
 manager.assertConsistent();
-console.log(`MOCK jobs: ${boards} boards, 4 workers, ${summary.guessCount} guesses in ${((performance.now() - start) / 1000).toFixed(1)} s`);
+const seconds = (performance.now() - start) / 1000;
+console.log(
+  `${strategy} jobs: ${boards} boards, ${workers} sandboxed workers: ${summary.won} won, ${summary.lost} lost, ` +
+    `${summary.guessCount} guesses (${(summary.guessCount / boards).toFixed(3)} per board) in ${seconds.toFixed(1)} s, ` +
+    `${(summary.guessCount / seconds).toFixed(0)} guesses/s`,
+);
 console.log(`events logged ${summary.revision}; peak worker RSS ${peakWorkerMb.toFixed(0)} MB; server RSS ${peakServerMb.toFixed(0)} MB; worst event-loop stall ~${worstStall.toFixed(0)} ms`);
 await manager.shutdown();

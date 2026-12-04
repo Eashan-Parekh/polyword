@@ -1,6 +1,6 @@
 # Solver jobs and worker isolation
 
-Only a **mock** solver exists. It ignores feedback and plays arbitrary words to exercise job control. Its guesses use up real attempts.
+Jobs run the real solver described in [solver.md](solver.md). Its guesses use up real attempts. The strategy is chosen per job from a fixed list (`STRATEGIES` in `src/shared/jobs.ts`); the default is `entropy`.
 
 ## Architecture
 
@@ -29,7 +29,9 @@ The worker is assumed hostile.
 
 Before the first job, a probe runs under the sandbox **without** the permission model and must be refused a file read, a signal, a program launch and a connection. If it is not, or the platform has no `sandbox-exec`, jobs are refused. There is no unsandboxed fallback.
 
-A worker receives: the public dictionary, `maxAttempts`, and per turn board ids, revisions, attempts left, new guess/feedback pairs and the outcome of its last guesses (error codes only).
+A worker receives: the public dictionary, the public list of words never used as answers, the public common-answer list, `maxAttempts`, the job's strategy name, seed and time budget, and per turn board ids, revisions, attempts left, new guess/feedback pairs and the outcome of its last guesses (error codes only).
+
+It replies with, per board: a guess, a reason (at most 200 characters), the number of candidates and how many the latest feedback removed, expected bits and expected candidates left, up to five candidate words, and decision metadata: the rule used (`mode`, from a fixed list), feedback groups (0 to 243), win probability (0 to 1 or null), guesses scored, compute time and whether the decision was reused. Every field is checked: exact keys, counts that are whole numbers up to 65,536, finite non-negative measures, five-letter lowercase sample words.
 
 `tests/isolation.test.ts` runs a hostile program: without the sandbox all 18 attacks succeed; with it all 20 are refused, with the kernel layer alone and with both layers.
 
@@ -70,19 +72,25 @@ created ─start─> queued ──(free slot)──> running ──(all boards f
 | Request | Purpose |
 | --- | --- |
 | `GET /api/sessions/:id/jobs` | jobs and whether isolation is available |
-| `POST /api/sessions/:id/jobs` | `{boards, batchSize?, delayMs?}`; boards is `{ids}`, `{range:{first,count}}` or `{unassigned:{count}}` |
-| `GET /api/sessions/:id/jobs/:jobId` | status and progress |
+| `POST /api/sessions/:id/jobs` | `{boards, batchSize?, delayMs?, strategy?, seed?}`; boards is `{ids}`, `{range:{first,count}}` or `{unassigned:{count}}`; strategy is `entropy` (default), `expected_size`, `frequency`, `random`, `lookahead` or `weighted` |
+| `GET /api/sessions/:id/jobs/:jobId` | status, progress, timing (`startedAt`, `finishedAt`, `activeMs`) and settings |
+| `GET /api/sessions/:id/boards/:boardId/analysis` | the board's public view, candidates after each guess and the words that fit now (computed from public feedback, at most 500 listed), and the solver's recorded decisions |
+| `POST /api/solver/concurrency` | `{maxRunning}`, 1 to 4: worker processes allowed at once, across all sessions |
 | `POST .../:jobId/start`, `pause`, `resume`, `cancel` | control |
 
 ## Events
 
-Published into the session's event log, so ordering, reconnection and resync work as described in `live-updates.md`: `solver.started`, `paused`, `resumed`, `cancelled`, `completed`, `failed`, `progress` and `guess_selected`. `solverId` is the job id. Feedback is not repeated in a solver event; `board.feedback_generated` carries it. A resync does not replay events, so the UI re-reads the job list.
+Published into the session's event log, so ordering, reconnection and resync work as described in `live-updates.md`. Per turn: one `solver.decisions` (a compact record per guess), then the game's one `board.guesses` (every accepted guess with its feedback). Lifecycle: `solver.started`, `paused`, `resumed`, `cancelled`, `completed`, `failed`. `solver.progress` is published on every state change and otherwise at most every 500 ms per job. `solverId` is the job id.
+
+A job's `completed` event always follows the `board.guesses` event of its last guesses: while a job's own guesses are being applied, completion waits for that event to be published. A maximum-size job publishes about 250 events in all (tested: under 1,000, with the whole history still in the log).
+
+The solver's explanation text and sample words are not broadcast. The manager keeps every decision record per board (at most 260,000 per session, dropped with the session) for `GET .../analysis`.
 
 ## Resource limits (`JobManager` options)
 
 | Limit | Default |
 | --- | --- |
-| Worker processes at once (others queue) | 2 |
+| Worker processes at once (others queue) | 2; adjustable from 1 to 4 |
 | Unfinished jobs, all sessions | 32 |
 | Finished job records per session | 20 |
 | Boards per turn | 50 (max 500) |
@@ -93,23 +101,18 @@ Published into the session's event log, so ordering, reconnection and resync wor
 
 Backpressure: turns are lock step, so one is outstanding per worker. Sessions with unfinished jobs (including paused) are never evicted; if every slot is protected, creating a session fails with `session_limit`. Deleting a session explicitly kills its jobs.
 
-## Phase 3: adding a real solver
+## Solver code rules
 
-1. Replace `chooseGuess` in `src/solver/worker/main.ts`, and implement `Strategy` (`src/solver/types.ts`) there.
-2. Keep all solver code under `src/solver` (and `src/shared`). It can read nothing else, including `node_modules`. The server must never import it.
-3. Rebuild candidates from `newGuesses`; a new process gets full history.
-4. Answer each turn within the time limit; lower `batchSize` for expensive strategies.
-5. Candidate lists per board cost about 305 MB at maximum size, above one worker's comfort; share lists between boards with equal histories.
-6. Answers are unique across a session, but a job learns only about its own boards.
-7. To publish candidate counts, extend the protocol and its validator, then emit `solver.candidates_updated` from the manager. Keep the exact-fields rule.
-8. Remove the "mock" labels, and make `strategy` a value the server chooses from a fixed list.
+1. All solver code is under `src/solver` (and `src/shared`). It can read nothing else, including `node_modules`. The server never imports it (a test enforces both).
+2. A worker must rebuild its state from `newGuesses`; a new process gets the full history.
+3. It must answer within the time limit; it gets half of it as `budgetMs` and leaves boards it did not reach for the next turn.
 
 ## Known limitations
 
 - Solver jobs work on macOS only.
 - CPU use is not capped beyond the turn timeout.
 - Memory is polled, so a very fast allocation can briefly exceed the limit.
-- If the server is killed with SIGKILL, a worker that ignores the closed pipe would be left running (still sandboxed). The mock exits.
+- If the server is killed with SIGKILL, a worker that ignores the closed pipe would be left running (still sandboxed). The real worker exits when its input closes.
 - The boundary confines the worker. It does not authenticate other programs on this machine using the HTTP API.
 - A session replaced from another tab takes its jobs with it.
 - With the job panel open, the large board on short screens scrolls.

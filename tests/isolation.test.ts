@@ -93,7 +93,7 @@ test('the self-test passes here', { skip }, async () => {
 
 test('without working isolation, jobs are refused rather than run unconfined', async () => {
   const service = newService();
-  const manager = new JobManager(service, dictionary.words, {
+  const manager = new JobManager(service, dictionary, {
     isolation: async () => ({ available: false, reason: 'no sandbox here' }),
   });
   const { sessionId } = await service.createSession({ boardCount: 2 });
@@ -107,7 +107,7 @@ test('nothing sent to a worker reveals a secret, including error replies', { ski
     random: () => 0,
   });
   const secrets = revealAll(new Session('twin', dictionary, { boardCount: 30 }, () => 0));
-  const manager = new JobManager(service, dictionary.words, { onWorkerSend: (line) => sent.push(line) });
+  const manager = new JobManager(service, dictionary, { onWorkerSend: (line) => sent.push(line) });
   const { sessionId } = await service.createSession({ boardCount: 30 });
   const job = await manager.createJob(sessionId, { boards: { unassigned: { count: 30 } }, batchSize: 7, delayMs: 5 });
   await manager.jobAction(sessionId, job.jobId, 'start');
@@ -117,8 +117,11 @@ test('nothing sent to a worker reveals a secret, including error replies', { ski
   assert.equal((await manager.getJob(sessionId, job.jobId)).state, 'completed');
 
   const [init, ...turns] = sent.map((line) => JSON.parse(line));
-  assert.deepEqual(Object.keys(init).sort(), ['maxAttempts', 'type', 'words']);
+  assert.deepEqual(Object.keys(init).sort(), ['budgetMs', 'commonAnswers', 'maxAttempts', 'neverAnswers', 'seed', 'strategy', 'type', 'words']);
   assert.deepEqual(init.words, dictionary.words, 'only the public dictionary, in its public order');
+  assert.deepEqual(init.neverAnswers, dictionary.neverAnswers, 'and the public list of words never used as answers');
+  for (const secret of secrets) assert.ok(!init.neverAnswers.includes(secret));
+  assert.deepEqual(init.commonAnswers, dictionary.commonAnswers, 'the public common-answer list, unchanged by the session');
 
   const keys = new Set<string>();
   const walk = (value: unknown) => {

@@ -33,6 +33,8 @@ const session = (id: string) => `/sessions/${encodeURIComponent(id)}`;
 
 export const api: GameApi & RevealApi & JobApi = {
   listJobs: (id) => request('GET', `${session(id)}/jobs`),
+  setConcurrency: (maxRunning) => request('POST', '/solver/concurrency', { maxRunning }),
+  analyzeBoard: (id, boardId) => request('GET', `${session(id)}/boards/${boardId}/analysis`),
   createJob: (id, job) => request('POST', `${session(id)}/jobs`, job),
   jobAction: (id, jobId, action) => request('POST', `${session(id)}/jobs/${encodeURIComponent(jobId)}/${action}`, {}),
   getRules: () => request('GET', '/rules'),

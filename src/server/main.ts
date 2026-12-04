@@ -9,7 +9,7 @@ const port = Number(process.env.PORT ?? 8787);
 const dist = fileURLToPath(new URL('../../dist', import.meta.url));
 const dictionary = loadDictionary();
 const service = new GameService(dictionary);
-const jobs = new JobManager(service, dictionary.words);
+const jobs = new JobManager(service, dictionary);
 const app = createApp(service, existsSync(dist) ? dist : undefined, jobs);
 
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {

@@ -1,7 +1,8 @@
 import { LIMITS, STATUS_BY_CODE } from '../shared/api.ts';
 import type { BoardView, GuessView, SessionConfig, SessionSummary, StatusCode } from '../shared/api.ts';
 import { ALL_CORRECT, decodePattern, scoreGuess } from '../shared/feedback.ts';
-import type { SessionEvent, SolverEventData } from '../shared/events.ts';
+import type { GuessEntry, SessionEvent, SolverEventData } from '../shared/events.ts';
+import type { GuessOutcome, GuessRequest } from '../shared/api.ts';
 import { isWellFormedWord, normalizeWord } from '../shared/words.ts';
 import type { Dictionary } from './dictionary.ts';
 import { GameError } from './errors.ts';
@@ -35,6 +36,8 @@ export class Session {
   readonly #status: Uint8Array;
   readonly #tally: [number, number, number];
   #guessCount = 0;
+  /** Guesses used on won boards, summed. */
+  #wonGuesses = 0;
   /** Owned here so that no change to a board can happen without being logged. */
   readonly #log: EventLog;
 
@@ -81,13 +84,13 @@ export class Session {
   /** Records solver progress in the same ordered stream. Does not touch any board. */
   recordSolverEvent(event: SolverEventData): void {
     if (!event.type.startsWith('solver.')) throw new GameError('invalid_request', 'Not a solver event');
-    if ('boardId' in event) this.#assertBoard(event.boardId);
+    if (event.type === 'solver.decisions') for (const d of event.decisions) this.#assertBoard(d.boardId);
     this.#log.append(event);
   }
 
   summary(): SessionSummary {
     const [active, won, lost] = this.#tally;
-    return { sessionId: this.id, boardCount: this.boardCount, maxAttempts: this.maxAttempts, active, won, lost, guessCount: this.#guessCount, revision: this.#log.revision };
+    return { sessionId: this.id, boardCount: this.boardCount, maxAttempts: this.maxAttempts, active, won, lost, guessCount: this.#guessCount, wonGuesses: this.#wonGuesses, revision: this.#log.revision };
   }
 
   statuses(): string {
@@ -114,8 +117,37 @@ export class Session {
     };
   }
 
-  /** Applies one guess to one board. Throws without changing anything if the guess is rejected. */
+  /** Applies one guess to one board and logs it. Throws without changing anything if the guess is rejected. */
   guess(boardId: number, raw: string, expectedRevision?: number): BoardView {
+    const entry = this.#apply(boardId, raw, expectedRevision);
+    this.#logGuesses([entry]);
+    return this.board(boardId);
+  }
+
+  /**
+   * Applies several guesses in order and logs every accepted one in a single
+   * event. A rejected guess changes nothing and does not stop the others.
+   */
+  guessBatch(requests: readonly GuessRequest[]): GuessOutcome[] {
+    const entries: GuessEntry[] = [];
+    const outcomes = requests.map(({ boardId, guess, expectedRevision }): GuessOutcome => {
+      try {
+        entries.push(this.#apply(boardId, guess, expectedRevision));
+        return { ok: true, boardId, board: this.board(boardId) };
+      } catch (error) {
+        if (!(error instanceof GameError)) throw error;
+        return { ok: false, boardId, error: error.code, message: error.message };
+      }
+    });
+    if (entries.length) this.#logGuesses(entries);
+    return outcomes;
+  }
+
+  #logGuesses(entries: GuessEntry[]): void {
+    this.#log.append({ type: 'board.guesses', entries, guessCount: this.#guessCount, wonGuesses: this.#wonGuesses });
+  }
+
+  #apply(boardId: number, raw: string, expectedRevision?: number): GuessEntry {
     this.#assertBoard(boardId);
     if (expectedRevision !== undefined && expectedRevision !== this.#used[boardId]) {
       throw new GameError('stale_revision', 'That board has changed since you last saw it');
@@ -140,23 +172,16 @@ export class Session {
       this.#status[boardId] = next;
       this.#tally[ACTIVE]--;
       this.#tally[next]++;
+      if (next === WON) this.#wonGuesses += used + 1;
     }
-
-    const ref = { boardId, boardRevision: used + 1 };
-    const view = this.board(boardId);
-    this.#log.append({ type: 'board.guess_submitted', ...ref, guess: word });
-    this.#log.append({
-      type: 'board.feedback_generated',
-      ...ref,
+    return {
+      boardId,
+      boardRevision: used + 1,
       guess: word,
       pattern,
-      status: view.status,
-      attemptsRemaining: view.attemptsRemaining,
-      guessCount: this.#guessCount,
-    });
-    if (next === WON) this.#log.append({ type: 'board.completed', ...ref, attemptsUsed: used + 1 });
-    if (next === LOST) this.#log.append({ type: 'board.failed', ...ref });
-    return view;
+      status: next === WON ? 'won' : next === LOST ? 'lost' : 'active',
+      attemptsRemaining: next === ACTIVE ? this.maxAttempts - used - 1 : 0,
+    };
   }
 
   revealAnswer(boardId: number): string {

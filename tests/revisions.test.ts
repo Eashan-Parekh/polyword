@@ -41,7 +41,7 @@ test('rejected operations change no revision', () => {
     () => session.guess(1, 'abc'),
     () => session.guess(9, 'crane'),
     () => session.guess(1, 'crane', 5),
-    () => session.recordSolverEvent({ type: 'solver.guess_selected', solverId: 's', boardId: 9, boardRevision: 0, guess: 'crane', reason: '' }),
+    () => session.recordSolverEvent({ type: 'solver.decisions', solverId: 's', strategy: 'entropy', decisions: [{ boardId: 9, boardRevision: 0, guess: 'crane', remaining: 1, eliminated: 0, mode: 'entropy', bits: 0, expectedRemaining: 0, groups: 1, winProbability: null, evaluated: 1, computeMs: 0, reused: false }] }),
   ]) assert.throws(attempt);
   session.board(0);
   session.statuses();
@@ -57,14 +57,42 @@ test('a guess made against an old board revision is refused', () => {
   assert.equal(session.board(0).guesses.length, 1);
 });
 
-test('events are ordered: submitted, feedback, then completed or failed', () => {
+test('one accepted guess is one board.guesses event carrying its feedback and outcome', () => {
   const secret = revealAll(fixed(1))[0]!;
   const won = fixed(1);
   won.guess(0, secret);
-  assert.deepEqual(all(won).map((e) => e.type), ['board.created', 'board.guess_submitted', 'board.feedback_generated', 'board.completed']);
+  const [, wonEvent] = all(won);
+  assert.deepEqual(wonEvent, {
+    type: 'board.guesses',
+    entries: [{ boardId: 0, boardRevision: 1, guess: secret, pattern: 242, status: 'won', attemptsRemaining: 0 }],
+    guessCount: 1,
+    wonGuesses: 1,
+    revision: 2,
+  });
   const lost = fixed(1, 1);
   lost.guess(0, wrongGuess(secret));
-  assert.deepEqual(all(lost).map((e) => e.type), ['board.created', 'board.guess_submitted', 'board.feedback_generated', 'board.failed']);
+  const [, lostEvent] = all(lost);
+  assert.equal(lostEvent!.type === 'board.guesses' && lostEvent.entries[0]!.status, 'lost');
+});
+
+test('a batch of guesses is one event, in order, without the rejected ones', () => {
+  const session = fixed(3, 6);
+  const outcomes = session.guessBatch([
+    { boardId: 0, guess: 'crane' },
+    { boardId: 1, guess: 'zzzzz' },
+    { boardId: 2, guess: 'slate' },
+    { boardId: 0, guess: 'pious', expectedRevision: 1 },
+    { boardId: 0, guess: 'lymph', expectedRevision: 0 },
+  ]);
+  assert.deepEqual(outcomes.map((o) => o.ok), [true, false, true, true, false]);
+  const events = all(session);
+  assert.equal(events.length, 2);
+  const batch = events[1]!;
+  assert.ok(batch.type === 'board.guesses');
+  assert.deepEqual(batch.entries.map((e) => [e.boardId, e.boardRevision, e.guess]), [[0, 1, 'crane'], [2, 1, 'slate'], [0, 2, 'pious']]);
+  assert.equal(batch.guessCount, 3);
+  assert.deepEqual(session.guessBatch([{ boardId: 1, guess: 'qqqqq' }]).map((o) => o.ok), [false]);
+  assert.equal(session.revision, 2, 'a batch with nothing accepted logs nothing');
 });
 
 test('the same operations give the same revisions and events', () => {
@@ -89,9 +117,9 @@ test('solver events share the ordered stream and leave boards untouched', async 
   const { sessionId } = await service.createSession({ boardCount: 2 });
   const ref = { solverId: 'one', boardId: 1, boardRevision: 0 };
   service.publishSolverEvent(sessionId, { type: 'solver.started', solverId: 'one', strategy: 'none', boardCount: 2 });
-  service.publishSolverEvent(sessionId, { type: 'solver.guess_selected', ...ref, guess: 'crane', reason: 'test' });
-  service.publishSolverEvent(sessionId, { type: 'solver.feedback_received', ...ref, guess: 'crane', pattern: 0 });
-  service.publishSolverEvent(sessionId, { type: 'solver.candidates_updated', ...ref, remaining: 5 });
+  service.publishSolverEvent(sessionId, { type: 'solver.decisions', solverId: ref.solverId, strategy: 'entropy', decisions: [{ boardId: 1, boardRevision: 0, guess: 'crane', remaining: 5, eliminated: 3, mode: 'entropy', bits: 1, expectedRemaining: 2, groups: 3, winProbability: null, evaluated: 9, computeMs: 1, reused: false }] });
+  service.publishSolverEvent(sessionId, { type: 'solver.paused', solverId: 'one' });
+  service.publishSolverEvent(sessionId, { type: 'solver.resumed', solverId: 'one' });
   service.publishSolverEvent(sessionId, { type: 'solver.completed', solverId: 'one', outcome: 'cancelled', solved: 0, failed: 0 });
   const { events } = service.readEvents(sessionId, 1, 100);
   assert.deepEqual(events!.map((e: SessionEvent) => e.revision), [2, 3, 4, 5, 6]);

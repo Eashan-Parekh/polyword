@@ -10,6 +10,10 @@ export class Dictionary {
   readonly commonAnswerIds: readonly number[];
   /** Ids of other words usable as answers once the common pool runs out. */
   readonly rareIds: readonly number[];
+  /** The common answers as words (public: data/answers.txt without blocked words). */
+  readonly commonAnswers: readonly string[];
+  /** Accepted guesses that are never chosen as answers (blocked words). Public, like the rest of the list. */
+  readonly neverAnswers: readonly string[];
   readonly #ids: Map<string, number>;
 
   /** `blocked` words are accepted as guesses but are never chosen as answers. */
@@ -32,6 +36,8 @@ export class Dictionary {
     }
     this.commonAnswerIds = [...common];
     this.rareIds = this.words.map((_, i) => i).filter((i) => !common.has(i) && !excluded.has(this.words[i]!));
+    this.neverAnswers = this.words.filter((w) => excluded.has(w));
+    this.commonAnswers = this.commonAnswerIds.map((i) => this.words[i]!);
   }
 
   /** Most boards one session can have, since every board needs its own answer. */

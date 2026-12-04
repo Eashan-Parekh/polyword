@@ -15,6 +15,9 @@ const skip = process.platform !== 'darwin' && 'the sandbox is macOS only';
 const fixtures = fileURLToPath(new URL('./fixtures', import.meta.url));
 const misbehaving = (mode: string) => ({ entry: `${fixtures}/worker.ts`, codeDirs: [fixtures], args: [mode] });
 
+/** Events a job emits for every guess; `types()` leaves them out to show the lifecycle. */
+const PER_GUESS = ['solver.progress', 'solver.decisions'];
+
 type Options = JobManagerOptions & { boards?: number; attempts?: number; service?: GameServiceOptions; words?: boolean };
 
 /** A service, a manager and a session; always shut down afterwards. */
@@ -34,7 +37,7 @@ type Context = Awaited<ReturnType<typeof setup>>;
 
 async function setup({ boards = 20, attempts = 20, service: serviceOptions, ...options }: Options) {
   const service = new GameService(dictionary, serviceOptions);
-  const manager = new JobManager(service, dictionary.words, options);
+  const manager = new JobManager(service, dictionary, options);
   const { sessionId } = await service.createSession({ boardCount: boards, maxAttempts: attempts });
 
   const create = (first = 0, count = boards, delayMs = 20, batchSize = 50) =>
@@ -59,7 +62,7 @@ async function setup({ boards = 20, attempts = 20, service: serviceOptions, ...o
     events()
       .filter((e): e is SessionEvent & { solverId: string; type: string } => 'solverId' in e && e.solverId === jobId)
       .map((e) => e.type)
-      .filter((t) => t !== 'solver.progress' && t !== 'solver.guess_selected');
+      .filter((t) => !PER_GUESS.includes(t));
   const guessCount = async () => (await service.getSession(sessionId)).guessCount;
   return { service, manager, sessionId, create, act, start, info, reaches, events, types, guessCount };
 }
@@ -111,7 +114,9 @@ jobTest('pausing a running job stops its process and all guessing; resuming cont
   const frozen = await ctx.guessCount();
   await sleep(150);
   assert.equal(await ctx.guessCount(), frozen);
-  assert.equal((await ctx.info(jobId)).pending, 20, 'a paused job keeps its boards');
+  const paused = await ctx.info(jobId);
+  assert.equal(paused.pending, 20 - paused.solved - paused.failed, 'a paused job keeps its unfinished boards');
+  assert.ok(paused.pending > 0);
   await ctx.act(jobId, 'resume');
   while ((await ctx.guessCount()) <= frozen) await sleep(5);
   await ctx.act(jobId, 'cancel');
@@ -175,10 +180,10 @@ jobTest('multiple jobs work on separate groups of boards at the same time', { bo
   const done = [];
   for (const id of jobs) done.push(await ctx.reaches(id, 'completed'));
   assert.deepEqual(done.map((j) => j.solved + j.failed), [30, 30, 20]);
-  // Every guess_selected event stays within its own job's group.
+  // Every decision stays within its own job's group.
   for (const event of ctx.events()) {
-    if (event.type !== 'solver.guess_selected') continue;
-    assert.equal(jobs.indexOf(event.solverId), Math.floor(event.boardId / 30), `board ${event.boardId}`);
+    if (event.type !== 'solver.decisions') continue;
+    for (const d of event.decisions) assert.equal(jobs.indexOf(event.solverId), Math.floor(d.boardId / 30), `board ${d.boardId}`);
   }
   assert.equal(done.reduce((sum, j) => sum + j.guesses, 0), await ctx.guessCount());
   const boards = await ctx.service.getBoards(ctx.sessionId, [80, 89]);
@@ -211,6 +216,10 @@ for (const [mode, failure] of [
   ['proto', 'protocol_violation'],
   ['oversize', 'protocol_violation'],
   ['bad-words', 'no_progress'],
+  ['bad-stats', 'protocol_violation'],
+  ['bad-sample', 'protocol_violation'],
+  ['bad-mode', 'protocol_violation'],
+  ['bad-probability', 'protocol_violation'],
 ] as const) {
   const limits = { turnTimeoutMs: mode === 'hang' ? 300 : 15_000, ...(mode === 'memory' && { maxRssMb: 200 }), ...(mode === 'heap' && { heapMb: 64 }) };
   jobTest(`worker "${mode}" fails its job with ${failure} and releases everything`, { program: misbehaving(mode), limits }, async (ctx) => {
@@ -311,7 +320,7 @@ jobTest('deleting a session stops its workers and forgets its jobs', {}, async (
 
 test('job events reach live clients, and a disconnected one recovers', { skip }, async () => {
   const server = await startServer();
-  const manager = new JobManager(server.service, dictionary.words);
+  const manager = new JobManager(server.service, dictionary);
   const { sessionId } = await server.service.createSession({ boardCount: 6, maxAttempts: 3 });
   const client = await openClient(server.base, server.service, sessionId, 60);
   try {
@@ -321,7 +330,7 @@ test('job events reach live clients, and a disconnected one recovers', { skip },
     await until(() => !!client.store.board(0) && client.store.connection === 'live', 'client');
     const job = await manager.createJob(sessionId, { boards: { unassigned: { count: 6 } }, delayMs: 100, batchSize: 6 });
     await manager.jobAction(sessionId, job.jobId, 'start');
-    await until(() => seen.includes('solver.guess_selected'), 'first guesses');
+    await until(() => seen.includes('solver.decisions'), 'first guesses');
     client.dropConnection();
     await manager.jobAction(sessionId, job.jobId, 'pause');
     await manager.jobAction(sessionId, job.jobId, 'resume');
@@ -345,7 +354,7 @@ test('job events reach live clients, and a disconnected one recovers', { skip },
 
 test('job control over HTTP', { skip }, async () => {
   const service = new GameService(dictionary);
-  const manager = new JobManager(service, dictionary.words);
+  const manager = new JobManager(service, dictionary);
   const app = createApp(service, undefined, manager);
   await new Promise<void>((done) => app.listen(0, '127.0.0.1', done));
   const { port } = app.address() as { port: number };
@@ -354,10 +363,13 @@ test('job control over HTTP', { skip }, async () => {
   const post = (url: string, body: unknown = {}) =>
     fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   try {
-    const created = await post(base, { boards: { ids: [0, 1] }, delayMs: 5000, program: 'evil.ts', strategy: 'x' });
+    for (const strategy of ['x', '../evil.ts', 'constructor', '__proto__', 7]) {
+      assert.equal((await post(base, { boards: { ids: [0, 1] }, strategy })).status, 400, `strategy ${String(strategy)}`);
+    }
+    const created = await post(base, { boards: { ids: [0, 1] }, delayMs: 5000, program: 'evil.ts', strategy: 'expected_size' });
     assert.equal(created.status, 201);
     const { jobId, strategy } = (await created.json()) as { jobId: string; strategy: string };
-    assert.equal(strategy, 'mock', 'the request cannot choose what runs');
+    assert.equal(strategy, 'expected_size', 'the request picks from a fixed list; other fields are ignored');
     assert.equal((await post(`${base}/${jobId}/start`)).status, 200);
     assert.equal((await post(`${base}/${jobId}/start`)).status, 409);
     assert.equal((await post(base, { boards: { ids: [1] } })).status, 409);

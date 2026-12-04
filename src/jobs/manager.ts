@@ -5,11 +5,16 @@
  */
 import { GameError } from '../engine/errors.ts';
 import type { GameService } from '../engine/gameService.ts';
-import type { SolverEventData } from '../shared/events.ts';
+import { fittingWords } from '../shared/candidates.ts';
+import { PROGRESS_INTERVAL_MS, type DecisionSummary, type SolverEventData } from '../shared/events.ts';
 import {
+  DEFAULT_STRATEGY,
   JOB_LIMITS,
   TERMINAL_STATES,
+  isStrategyName,
+  type BoardAnalysis,
   type BoardSelection,
+  type DecisionRecord,
   type JobAction,
   type JobApi,
   type JobFailure,
@@ -17,6 +22,7 @@ import {
   type JobList,
   type JobRequest,
   type JobState,
+  type StrategyName,
   type TurnBoard,
   type TurnResult,
 } from '../shared/jobs.ts';
@@ -38,6 +44,21 @@ export interface JobManagerOptions {
   onWorkerSend?: (line: string) => void;
 }
 
+/** The public word list a worker is given. */
+export interface PublicWords {
+  /** Every accepted guess. */
+  words: readonly string[];
+  /** Accepted guesses the rules never use as answers. */
+  neverAnswers: readonly string[];
+  /** The public common-answer list. */
+  commonAnswers: readonly string[];
+}
+
+/** Decision records kept per session for inspection; enough for every board of the largest session to use 20 attempts. */
+const MAX_RECORDS_PER_SESSION = 260_000;
+/** Candidate words returned by one board analysis. */
+const MAX_LISTED_CANDIDATES = 500;
+
 /** Turns in a row without an accepted guess before a job is given up on. */
 const MAX_IDLE_TURNS = 5;
 
@@ -54,14 +75,29 @@ interface Job {
   guesses: number;
   batchSize: number;
   delayMs: number;
+  strategy: StrategyName;
+  seed: number;
   started: boolean;
+  /** True while this job's guesses are being applied, so that completion waits for their feedback events. */
+  submitting: boolean;
+  startedAt: number | null;
+  finishedAt: number | null;
+  /** Running time accumulated before the current run, and when the current run began. */
+  activeMs: number;
+  runningSince: number | null;
+  /** When `progress` was last published, for throttling. */
+  lastProgress: number;
   worker: WorkerProcess | null;
   unpin: (() => void) | null;
 }
 
 export class JobManager implements JobApi {
   readonly #service: GameService;
-  readonly #words: Promise<readonly string[]>;
+  readonly #words: PublicWords;
+  /** Allowed answers, the pool for candidate inspection. */
+  readonly #answerPool: readonly string[];
+  /** sessionId -> boardId -> decisions made for that board, oldest first. */
+  readonly #records = new Map<string, { count: number; boards: Map<number, DecisionRecord[]> }>();
   readonly #options;
   readonly #limits: WorkerLimits;
   readonly #jobs = new Map<string, Job>();
@@ -72,9 +108,11 @@ export class JobManager implements JobApi {
   readonly #workers = new Set<WorkerProcess>();
   readonly #unhook: () => void;
 
-  constructor(service: GameService, words: readonly string[], options: JobManagerOptions = {}) {
+  constructor(service: GameService, words: PublicWords, options: JobManagerOptions = {}) {
     this.#service = service;
-    this.#words = Promise.resolve(words);
+    this.#words = { words: words.words, neverAnswers: words.neverAnswers, commonAnswers: words.commonAnswers };
+    const never = new Set(words.neverAnswers);
+    this.#answerPool = words.words.filter((w) => !never.has(w));
     this.#options = { maxRunning: 2, maxActiveJobs: 32, maxFinishedJobs: 20, ...options };
     this.#limits = { turnTimeoutMs: 10_000, heapMb: 192, maxRssMb: 512, ...options.limits };
     this.#unhook = service.observe({
@@ -97,8 +135,49 @@ export class JobManager implements JobApi {
     const isolation = await this.#isolation();
     return {
       jobs: [...this.#jobs.values()].filter((j) => j.sessionId === sessionId).map(info),
-      solver: { ...isolation, maxRunning: this.#options.maxRunning },
+      solver: this.#solverInfo(isolation),
     };
+  }
+
+  #solverInfo(isolation: IsolationStatus): JobList['solver'] {
+    return { ...isolation, maxRunning: this.#options.maxRunning, running: this.#workers.size, maxWorkers: JOB_LIMITS.maxWorkers };
+  }
+
+  async setConcurrency(maxRunning: number): Promise<JobList['solver']> {
+    this.#options.maxRunning = bounded(maxRunning, this.#options.maxRunning, 1, JOB_LIMITS.maxWorkers, 'maxRunning');
+    // Fewer slots: running workers finish their jobs; nothing new starts until a slot frees.
+    this.#pump();
+    return this.#solverInfo(await this.#isolation());
+  }
+
+  /**
+   * The public record of one board: its guesses and feedback, the candidates
+   * consistent with them (computed here from that public history, never from
+   * the answer), and the solver's recorded decisions.
+   */
+  async analyzeBoard(sessionId: string, boardId: number): Promise<BoardAnalysis> {
+    if (!Number.isInteger(boardId)) throw new GameError('board_not_found', 'No such board');
+    const [board] = await this.#service.getBoards(sessionId, [boardId]);
+    const history = board!.guesses.map((g) => ({ guess: g.word, pattern: g.pattern }));
+    const { after, words } = fittingWords(this.#answerPool, history);
+    const listed = history.length === 0 ? [] : words.slice(0, MAX_LISTED_CANDIDATES);
+    return {
+      board: board!,
+      allowedAnswers: this.#answerPool.length,
+      candidatesAfter: after,
+      candidates: { total: history.length === 0 ? this.#answerPool.length : words.length, words: listed, truncated: listed.length < (history.length === 0 ? this.#answerPool.length : words.length) },
+      decisions: [...(this.#records.get(sessionId)?.boards.get(boardId) ?? [])],
+    };
+  }
+
+  #record(job: Job, decision: DecisionRecord): void {
+    let store = this.#records.get(job.sessionId);
+    if (!store) this.#records.set(job.sessionId, (store = { count: 0, boards: new Map() }));
+    if (store.count >= MAX_RECORDS_PER_SESSION) return; // bounded; the live events still carry the numbers
+    store.count++;
+    const list = store.boards.get(decision.boardId);
+    if (list) list.push(decision);
+    else store.boards.set(decision.boardId, [decision]);
   }
 
   async getJob(sessionId: string, jobId: string): Promise<JobInfo> {
@@ -110,6 +189,10 @@ export class JobManager implements JobApi {
     if (!isolation.available) throw new GameError('solver_unavailable', isolation.reason!);
     const batchSize = bounded(request.batchSize, JOB_LIMITS.defaultBatchSize, 1, JOB_LIMITS.maxBatchSize, 'batchSize');
     const delayMs = bounded(request.delayMs, JOB_LIMITS.defaultDelayMs, 0, JOB_LIMITS.maxDelayMs, 'delayMs');
+    const seed = bounded(request.seed, 1, 0, 2 ** 31 - 1, 'seed');
+    const strategy = request.strategy ?? DEFAULT_STRATEGY;
+    // What runs is chosen from a fixed list; the request only names an entry.
+    if (!isStrategyName(strategy)) throw new GameError('invalid_request', 'Unknown strategy');
     const { statuses } = await this.#service.getSnapshot(sessionId);
 
     // No await from here on, so checking and claiming boards cannot interleave.
@@ -133,7 +216,15 @@ export class JobManager implements JobApi {
       guesses: 0,
       batchSize,
       delayMs,
+      strategy,
+      seed,
       started: false,
+      submitting: false,
+      startedAt: null,
+      finishedAt: null,
+      activeMs: 0,
+      runningSince: null,
+      lastProgress: 0,
       worker: null,
       // Taken last-but-atomic: throws if the session vanished meanwhile.
       unpin: this.#service.pin(sessionId),
@@ -209,7 +300,7 @@ export class JobManager implements JobApi {
     while (this.#queue.length > 0 && this.#workers.size < this.#options.maxRunning) {
       const job = this.#queue.shift()!;
       this.#move(job, 'running');
-      if (!job.started) this.#emit(job, { type: 'solver.started', solverId: job.id, strategy: 'mock', boardCount: job.total });
+      if (!job.started) this.#emit(job, { type: 'solver.started', solverId: job.id, strategy: job.strategy, boardCount: job.total });
       job.started = true;
       this.#progress(job);
       this.#run(job).catch((error: unknown) => {
@@ -239,9 +330,18 @@ export class JobManager implements JobApi {
     const current = () => job.worker === worker && job.state === 'running';
 
     const { maxAttempts } = await this.#service.getSession(job.sessionId);
-    const words = await this.#words;
     if (!current()) return;
-    worker.send({ type: 'init', maxAttempts, words });
+    worker.send({
+      type: 'init',
+      maxAttempts,
+      words: this.#words.words,
+      neverAnswers: this.#words.neverAnswers,
+      commonAnswers: this.#words.commonAnswers,
+      strategy: job.strategy,
+      seed: job.seed,
+      // Leave room for the server's side of the turn inside the hard limit.
+      budgetMs: Math.max(1, Math.floor(this.#limits.turnTimeoutMs / 2)),
+    });
 
     /** Board revisions this worker process has been told about. */
     const told = new Map<number, number>();
@@ -266,15 +366,41 @@ export class JobManager implements JobApi {
       if (!current()) return;
 
       const revisions = new Map(boards.map((b) => [b.boardId, b.revision]));
-      for (const { boardId, guess, reason } of reply.guesses) {
-        // Text from the worker is shown only if it is a plain word.
-        if (!/^[a-z]{5}$/.test(guess)) continue;
-        this.#emit(job, { type: 'solver.guess_selected', solverId: job.id, boardId, boardRevision: revisions.get(boardId)!, guess, reason });
+      // One event for the whole turn: what was chosen and the numbers behind it.
+      const decisions: DecisionSummary[] = [];
+      const now = Date.now();
+      for (const g of reply.guesses) {
+        // Words from the worker are shown only if they are plain words.
+        if (!/^[a-z]{5}$/.test(g.guess)) continue;
+        const summary: DecisionSummary = {
+          boardId: g.boardId,
+          boardRevision: revisions.get(g.boardId)!,
+          guess: g.guess,
+          remaining: g.remaining,
+          eliminated: g.eliminated,
+          mode: g.mode,
+          bits: g.bits,
+          expectedRemaining: g.expectedRemaining,
+          groups: g.groups,
+          winProbability: g.winProbability,
+          evaluated: g.evaluated,
+          computeMs: g.computeMs,
+          reused: g.reused,
+        };
+        decisions.push(summary);
+        this.#record(job, { ...summary, solverId: job.id, strategy: job.strategy, reason: g.reason, sample: g.sample, at: now });
       }
-      const outcome = await this.#service.submitGuesses(
-        job.sessionId,
-        reply.guesses.map(({ boardId, guess }) => ({ boardId, guess, expectedRevision: revisions.get(boardId)! })),
-      );
+      if (decisions.length) this.#emit(job, { type: 'solver.decisions', solverId: job.id, strategy: job.strategy, decisions });
+      job.submitting = true;
+      let outcome;
+      try {
+        outcome = await this.#service.submitGuesses(
+          job.sessionId,
+          reply.guesses.map(({ boardId, guess }) => ({ boardId, guess, expectedRevision: revisions.get(boardId)! })),
+        );
+      } finally {
+        job.submitting = false;
+      }
       results = outcome.results.map((result): TurnResult => {
         if (!result.ok) return { boardId: result.boardId, accepted: false, error: result.error };
         const last = result.board.guesses.at(-1)!;
@@ -292,12 +418,13 @@ export class JobManager implements JobApi {
       job.guesses += accepted;
       // Rotate this batch to the back of the line.
       for (const id of ids) if (job.pending.delete(id)) job.pending.add(id);
-      // The last boards may have finished during that call: report the final count.
-      if (job.state === 'completed') this.#progress(job);
+      // The last boards may have finished during that call; now that their
+      // feedback has been reported, the job can say it is done.
+      this.#completeIfDone(job);
       if (!current()) return;
       idle = accepted > 0 ? 0 : idle + 1;
       if (idle >= MAX_IDLE_TURNS) return this.#fail(job, 'no_progress');
-      this.#progress(job);
+      this.#progress(job, false);
       if (job.delayMs > 0) await new Promise((r) => setTimeout(r, job.delayMs));
       else await new Promise((r) => setImmediate(r));
     }
@@ -312,9 +439,14 @@ export class JobManager implements JobApi {
     job.pending.delete(boardId);
     if (won) job.solved++;
     else job.failed++;
-    if (job.pending.size > 0) return;
+    // During the job's own submission, wait until its feedback events are out.
+    if (!job.submitting) this.#completeIfDone(job);
+  }
+
+  #completeIfDone(job: Job): void {
+    if (job.pending.size > 0 || isTerminal(job)) return;
     this.#unqueue(job);
-    if (job.state === 'cancelling') return;
+    if (job.state === 'cancelling') return; // finished off when its process exits
     this.#move(job, 'completed');
     job.worker?.stop();
     job.worker = null;
@@ -361,10 +493,21 @@ export class JobManager implements JobApi {
       this.#jobs.delete(job.id);
     }
     this.#owners.delete(sessionId);
+    this.#records.delete(sessionId);
   }
 
   #move(job: Job, next: JobState): void {
     if (!TRANSITIONS[job.state].includes(next)) throw new Error(`Illegal job transition ${job.state} -> ${next}`);
+    const now = Date.now();
+    if (job.runningSince !== null) {
+      job.activeMs += now - job.runningSince;
+      job.runningSince = null;
+    }
+    if (next === 'running') {
+      job.startedAt ??= now;
+      job.runningSince = now;
+    }
+    if (TERMINAL_STATES.includes(next)) job.finishedAt = now;
     job.state = next;
   }
 
@@ -373,7 +516,11 @@ export class JobManager implements JobApi {
     if (at !== -1) this.#queue.splice(at, 1);
   }
 
-  #progress(job: Job): void {
+  /** Publishes progress: always on a state change (`force`), otherwise at most every PROGRESS_INTERVAL_MS. */
+  #progress(job: Job, force = true): void {
+    const now = Date.now();
+    if (!force && now - job.lastProgress < PROGRESS_INTERVAL_MS) return;
+    job.lastProgress = now;
     const { state, solved, failed, guesses } = job;
     this.#emit(job, { type: 'solver.progress', solverId: job.id, state, solved, failed, pending: job.pending.size, guesses });
   }
@@ -397,8 +544,9 @@ export class JobManager implements JobApi {
 const isTerminal = (job: Job) => TERMINAL_STATES.includes(job.state);
 
 function info(job: Job): JobInfo {
-  const { id: jobId, sessionId, state, failure, total, solved, failed, guesses } = job;
-  return { jobId, sessionId, strategy: 'mock', state, failure, total, pending: job.pending.size, solved, failed, guesses };
+  const { id: jobId, sessionId, strategy, seed, state, failure, total, solved, failed, guesses, batchSize, delayMs, startedAt, finishedAt } = job;
+  const activeMs = job.activeMs + (job.runningSince === null ? 0 : Date.now() - job.runningSince);
+  return { jobId, sessionId, strategy, seed, state, failure, total, pending: job.pending.size, solved, failed, guesses, batchSize, delayMs, startedAt, finishedAt, activeMs };
 }
 
 function bounded(value: unknown, fallback: number, min: number, max: number, name: string): number {

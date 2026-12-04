@@ -29,6 +29,10 @@
     "dict:build": "node scripts/build-dictionary.ts",
     "dict:check": "node scripts/check-dictionary.ts",
     "bench:live": "node scripts/live-bench.ts",
-    "bench:jobs": "node scripts/job-bench.ts"
+    "bench:jobs": "node scripts/job-bench.ts",
+    "bench:solver": "node scripts/solver-bench.ts",
+    "solver:verify": "node scripts/verify-solver-scoring.ts",
+    "bench:dashboard": "node scripts/dashboard-bench.ts",
+    "solver:failures": "node scripts/solver-failures.ts"
   }
 }

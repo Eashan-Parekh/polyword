@@ -4,7 +4,6 @@ import type {
   GameApi,
   GameRules,
   GuessBatchResult,
-  GuessOutcome,
   GuessRequest,
   RevealApi,
   SessionConfig,
@@ -108,14 +107,7 @@ export class GameService implements GameApi, RevealApi {
     }
     const session = this.#session(sessionId);
     const before = session.revision;
-    const results = guesses.map(({ boardId, guess, expectedRevision }): GuessOutcome => {
-      try {
-        return { ok: true, boardId, board: session.guess(boardId, guess, expectedRevision) };
-      } catch (error) {
-        if (!(error instanceof GameError)) throw error;
-        return { ok: false, boardId, error: error.code, message: error.message };
-      }
-    });
+    const results = session.guessBatch(guesses);
     if (session.revision !== before) {
       this.#notify(sessionId);
       for (const result of results) {

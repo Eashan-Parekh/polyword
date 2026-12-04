@@ -77,7 +77,7 @@ export function FocusPanel({ store, boardId, nextActive, onSelect }: Props) {
   keyHandler.current = (e) => {
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     const target = e.target as HTMLElement;
-    if (target.tagName === 'INPUT' || (target.tagName === 'BUTTON' && (e.key === 'Enter' || e.key === ' '))) return;
+    if (target.tagName === 'INPUT' || target.tagName === 'SELECT' || (target.tagName === 'BUTTON' && (e.key === 'Enter' || e.key === ' '))) return;
     if (e.key === 'ArrowLeft') onSelect((boardId - 1 + boardCount) % boardCount);
     else if (e.key === 'ArrowRight') onSelect((boardId + 1) % boardCount);
     else if (e.key === 'Enter' || e.key === 'Backspace') press(e.key);

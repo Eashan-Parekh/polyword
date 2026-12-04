@@ -1,5 +1,5 @@
 /**
- * The only contract between players (human UI today, AI solver in Phase 2) and
+ * The only contract between players (the UI, and the job manager playing for the AI solver) and
  * the game. Nothing here carries a secret word for an unfinished board.
  */
 import type { SessionSnapshot } from './events.ts';
@@ -40,6 +40,8 @@ export interface SessionSummary {
   lost: number;
   /** Accepted guesses across all boards. */
   guessCount: number;
+  /** Guesses used on won boards, summed (so the average is wonGuesses / won). */
+  wonGuesses: number;
   /** Revision of the latest event in the session's log. */
   revision: number;
 }

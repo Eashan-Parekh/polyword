@@ -59,6 +59,10 @@ async function handle(
   const method = req.method;
 
   if (resource === 'rules' && method === 'GET') return send(res, 200, await service.getRules());
+  if (resource === 'solver' && sessionId === 'concurrency' && method === 'POST' && jobs) {
+    const { maxRunning } = await readJson(req);
+    return send(res, 200, await jobs.setConcurrency(maxRunning as number));
+  }
   if (resource !== 'sessions') return notFound(res);
 
   if (!sessionId) {
@@ -105,6 +109,10 @@ async function handle(
     }
     await service.getSession(sessionId); // 404 before any stream headers are sent
     return streamEvents(service, res, sessionId, Number(after));
+  }
+  if (action === 'boards' && verb === 'analysis' && method === 'GET' && jobs) {
+    if (!/^\d+$/.test(boardId ?? '')) throw new GameError('board_not_found', 'No such board');
+    return send(res, 200, await jobs.analyzeBoard(sessionId, Number(boardId)));
   }
   if (method !== 'POST') return notFound(res);
 

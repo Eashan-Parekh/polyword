@@ -4,13 +4,27 @@ import type { ToWorker } from '../../src/shared/jobs.ts';
 const mode = process.argv[2]!;
 const write = (value: unknown) => process.stdout.write((typeof value === 'string' ? value : JSON.stringify(value)) + '\n');
 const held: number[][] = [];
+/** The statistics every well-formed guess carries. */
+const stats = {
+  remaining: 1,
+  eliminated: 0,
+  bits: 0,
+  expectedRemaining: 0,
+  sample: [],
+  mode: 'entropy',
+  groups: 1,
+  winProbability: null,
+  evaluated: 1,
+  computeMs: 0,
+  reused: false,
+};
 
 function onTurn(message: Extract<ToWorker, { type: 'turn' }>): void {
   const { seq } = message;
-  const guesses = message.boards.map((b) => ({ boardId: b.boardId, guess: 'fuzzy', reason: 'test' }));
+  const guesses = message.boards.map((b) => ({ boardId: b.boardId, guess: 'fuzzy', reason: 'test', ...stats }));
   const first = message.boards[0]!.boardId;
   const reply = { type: 'actions', seq, guesses };
-  const one = (boardId: number, extra: object = {}) => ({ boardId, guess: 'fuzzy', reason: 'x', ...extra });
+  const one = (boardId: number, extra: object = {}) => ({ boardId, guess: 'fuzzy', reason: 'x', ...stats, ...extra });
 
   switch (mode) {
     case 'crash':
@@ -60,7 +74,20 @@ function onTurn(message: Extract<ToWorker, { type: 'turn' }>): void {
       break;
     case 'bad-words':
       // Well formed, but never a legal guess. The reason tries to smuggle text to the UI.
-      write({ type: 'actions', seq, guesses: message.boards.map((b) => ({ boardId: b.boardId, guess: '<script>', reason: 'x' })) });
+      write({ type: 'actions', seq, guesses: message.boards.map((b) => ({ boardId: b.boardId, guess: '<script>', reason: 'x', ...stats })) });
+      break;
+    case 'bad-stats':
+      // Well formed apart from statistics that no honest solver could report.
+      write({ type: 'actions', seq, guesses: [one(first, { remaining: -1 })] });
+      break;
+    case 'bad-mode':
+      write({ type: 'actions', seq, guesses: [one(first, { mode: 'telepathy' })] });
+      break;
+    case 'bad-probability':
+      write({ type: 'actions', seq, guesses: [one(first, { winProbability: 2 })] });
+      break;
+    case 'bad-sample':
+      write({ type: 'actions', seq, guesses: [one(first, { sample: ['<img src=x>'] })] });
       break;
     default:
       write(reply);

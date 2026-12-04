@@ -1,7 +1,5 @@
 # Solver
 
-`worker/main.ts` is a **mock**: it plays arbitrary words. No solving logic exists.
-`types.ts` sketches the Phase 3 strategy interface.
+The AI that plays the boards. See `docs/solver.md` for the algorithms and `docs/solver-jobs.md` for the sandbox and protocol.
 
-Everything here runs in a sandboxed process and may import only from `src/shared`.
-See `docs/solver-jobs.md` for the boundary, the protocol and how to add a real solver.
+Everything here runs in a sandboxed process and may import only from `src/shared`. The server never imports it.

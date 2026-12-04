@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { TERMINAL_STATES, type JobAction, type JobInfo, type JobList } from '../../shared/jobs.ts';
+import { DEFAULT_STRATEGY, STRATEGIES, TERMINAL_STATES, type JobAction, type JobInfo, type JobList, type StrategyName } from '../../shared/jobs.ts';
 import { api } from '../api.ts';
 import { useStore, type GameStore } from '../store.ts';
 
@@ -14,6 +14,7 @@ export function JobPanel({ store }: { store: GameStore }) {
   const [first, setFirst] = useState('1');
   const [count, setCount] = useState(String(Math.min(boardCount, 100)));
   const [delay, setDelay] = useState('500');
+  const [strategy, setStrategy] = useState<StrategyName>(DEFAULT_STRATEGY);
   const [busy, setBusy] = useState(false);
   /** Only the reply to the newest request is shown, so a slow one cannot undo a later one. */
   const latest = useRef(0);
@@ -66,6 +67,7 @@ export function JobPanel({ store }: { store: GameStore }) {
       const job = await api.createJob(sessionId, {
         boards: { range: { first: Number(first) - 1, count: Number(count) } },
         delayMs: Number(delay),
+        strategy,
       });
       await api.jobAction(sessionId, job.jobId, 'start');
     });
@@ -74,10 +76,9 @@ export function JobPanel({ store }: { store: GameStore }) {
 
   return (
     <section className="jobs" aria-label="Solver jobs">
-      <strong>Mock solver.</strong>{' '}
+      <strong>AI solver.</strong>{' '}
       <span className="muted">
-        This is a test of job control, not a solver. It plays arbitrary words and uses up real attempts on the boards
-        you assign.
+        It plays real guesses on the boards you assign and learns only from their feedback. Its guesses use up attempts.
       </span>
       {list && !list.solver.available && <p className="error">{list.solver.reason}</p>}
       <form
@@ -95,6 +96,16 @@ export function JobPanel({ store }: { store: GameStore }) {
           <input type="number" min={1} max={boardCount} value={count} onChange={(e) => setCount(e.target.value)} />
         </label>
         <label>
+          Strategy
+          <select value={strategy} onChange={(e) => setStrategy(e.target.value as StrategyName)}>
+            {(Object.keys(STRATEGIES) as StrategyName[]).map((name) => (
+              <option key={name} value={name}>
+                {STRATEGIES[name]}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
           Pause between turns (ms)
           <input type="number" min={0} max={10000} value={delay} onChange={(e) => setDelay(e.target.value)} />
         </label>
@@ -110,7 +121,9 @@ export function JobPanel({ store }: { store: GameStore }) {
       {list?.jobs.length === 0 && <p className="muted">No jobs yet.</p>}
       {list?.jobs.map((job, i) => (
         <div className="job" key={job.jobId} data-state={job.state}>
-          <span>Job {i + 1}</span>
+          <span title={STRATEGIES[job.strategy]}>
+            Job {i + 1} <span className="muted">{job.strategy.replace('_', ' ')}</span>
+          </span>
           <b>{job.state}</b>
           <progress max={job.total} value={job.solved + job.failed} aria-label="Boards finished" />
           <span className="muted">

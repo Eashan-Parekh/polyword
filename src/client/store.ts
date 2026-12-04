@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from 'react';
 import { LIMITS } from '../shared/api.ts';
 import type { BoardStatus, BoardView, GameApi, GuessOutcome, SessionSummary, StatusCode } from '../shared/api.ts';
-import type { ChangeFrame, SessionEvent, SessionSnapshot, SolverEventData } from '../shared/events.ts';
+import type { ChangeFrame, GuessEntry, SessionSnapshot, SolverEventData } from '../shared/events.ts';
 import { isSolverEvent } from '../shared/events.ts';
 import { decodePattern } from '../shared/feedback.ts';
 
@@ -44,6 +44,7 @@ export class GameStore {
   /** Newest board revision seen for boards whose data has not arrived yet. */
   readonly #required = new Map<number, number>();
   readonly #solverListeners = new Set<(event: SolverEventData) => void>();
+  readonly #guessListeners = new Set<(entries: readonly GuessEntry[], guessCount: number) => void>();
   readonly #resyncListeners = new Set<() => void>();
   readonly #schedule: (task: () => void) => void;
   #notifyPending = false;
@@ -75,6 +76,12 @@ export class GameStore {
   onSolverEvent(listener: (event: SolverEventData) => void): () => void {
     this.#solverListeners.add(listener);
     return () => this.#solverListeners.delete(listener);
+  }
+
+  /** Accepted guesses from the stream, in order (each at most once). */
+  onGuesses(listener: (entries: readonly GuessEntry[], guessCount: number) => void): () => void {
+    this.#guessListeners.add(listener);
+    return () => this.#guessListeners.delete(listener);
   }
 
   /** Called after a snapshot replaced missed events, solver events among them. */
@@ -110,7 +117,7 @@ export class GameStore {
       this.#putBoard(result.board);
       statuses.set(result.boardId, result.board.status);
     }
-    this.#applyStatuses(statuses, summary.guessCount);
+    this.#applyStatuses(statuses, summary.guessCount, summary.wonGuesses);
     this.#emit();
   }
 
@@ -122,6 +129,7 @@ export class GameStore {
     if (frame.sessionId !== this.summary.sessionId) return true;
     const statuses = new Map<number, BoardStatus>();
     let guessCount = this.summary.guessCount;
+    let wonGuesses = this.summary.wonGuesses;
     let complete = true;
     let changed = false;
     for (const event of frame.events) {
@@ -133,15 +141,18 @@ export class GameStore {
       this.revision = event.revision;
       changed = true;
       if (isSolverEvent(event)) this.#solverListeners.forEach((listener) => listener(event));
-      else if (event.type === 'board.feedback_generated') {
-        this.#applyFeedback(event);
-        statuses.set(event.boardId, event.status);
+      else if (event.type === 'board.guesses') {
+        for (const entry of event.entries) {
+          this.#applyFeedback(entry);
+          statuses.set(entry.boardId, entry.status);
+        }
         guessCount = Math.max(guessCount, event.guessCount);
+        wonGuesses = Math.max(wonGuesses, event.wonGuesses);
+        this.#guessListeners.forEach((listener) => listener(event.entries, event.guessCount));
       }
-      // The other board events repeat what feedback_generated already says.
     }
     if (changed) {
-      this.#applyStatuses(statuses, guessCount);
+      this.#applyStatuses(statuses, guessCount, wonGuesses);
       this.#emit();
     }
     return complete;
@@ -159,15 +170,15 @@ export class GameStore {
     for (let i = 0; i < statuses.length; i++) {
       if (statuses[i] !== 'a') updates.set(i, statuses[i] === 'w' ? 'won' : 'lost');
     }
-    this.#applyStatuses(updates, summary.guessCount);
+    this.#applyStatuses(updates, summary.guessCount, summary.wonGuesses);
     // Any board we hold may have missed guesses. Keep showing it while re-reading.
     for (const boardId of this.#boards.keys()) this.#request(boardId);
     this.#resyncListeners.forEach((listener) => listener());
     this.#emit();
   }
 
-  #applyFeedback(event: Extract<SessionEvent, { type: 'board.feedback_generated' }>): void {
-    const { boardId, boardRevision, guess, pattern, status, attemptsRemaining } = event;
+  #applyFeedback(entry: GuessEntry): void {
+    const { boardId, boardRevision, guess, pattern, status, attemptsRemaining } = entry;
     const board = this.#boards.get(boardId);
     if (board && boardRevision <= board.revision) return;
     if (board && boardRevision === board.revision + 1) {
@@ -193,7 +204,7 @@ export class GameStore {
   }
 
   /** A board only ever goes from active to finished, so this is safe to repeat. */
-  #applyStatuses(updates: Map<number, BoardStatus>, guessCount: number): void {
+  #applyStatuses(updates: Map<number, BoardStatus>, guessCount: number, wonGuesses = 0): void {
     let codes: string[] | null = null;
     let { won, lost } = this.summary;
     for (const [boardId, status] of updates) {
@@ -206,10 +217,11 @@ export class GameStore {
     }
     if (codes) this.statuses = codes.join('');
     guessCount = Math.max(guessCount, this.summary.guessCount);
+    wonGuesses = Math.max(wonGuesses, this.summary.wonGuesses);
     // Replaced only when something shown changes, to avoid needless re-renders.
-    if (codes || guessCount !== this.summary.guessCount) {
+    if (codes || guessCount !== this.summary.guessCount || wonGuesses !== this.summary.wonGuesses) {
       const active = this.summary.boardCount - won - lost;
-      this.summary = { ...this.summary, active, won, lost, guessCount };
+      this.summary = { ...this.summary, active, won, lost, guessCount, wonGuesses };
     }
   }
 

@@ -84,8 +84,10 @@ live(
     client.store.ensureBoard(7);
     await until(() => !!client.store.board(7) && client.store.connection === 'live', 'load');
     client.dropConnection();
-    await server.service.submitGuesses(sessionId, everyBoard(40, 'crane'));
-    await server.service.submitGuesses(sessionId, everyBoard(40, 'slate'));
+    // Eighty separate requests, eighty events: more than the log keeps.
+    for (const word of ['crane', 'slate']) {
+      for (let id = 0; id < 40; id++) await server.service.submitGuesses(sessionId, [{ boardId: id, guess: word }]);
+    }
     await caughtUp(server, client, sessionId);
     assert.equal(client.stats.resyncs, 1);
     await assertMirrors(server, client, sessionId, [7]);
@@ -148,7 +150,9 @@ live('deleting a session ends its streams and releases listeners', async (server
 
 live('Last-Event-ID resumes a standard EventSource; bad cursors are refused', async (server) => {
   const { sessionId } = await server.service.createSession({ boardCount: 1 });
+  // Two separate requests: revisions 2 and 3.
   await server.service.submitGuesses(sessionId, [{ boardId: 0, guess: 'crane' }]);
+  await server.service.submitGuesses(sessionId, [{ boardId: 0, guess: 'slate' }]);
   const url = `${server.base}/sessions/${sessionId}/events`;
   const abort = new AbortController();
   const response = await fetch(`${url}?after=0`, { headers: { 'Last-Event-ID': '2' }, signal: abort.signal });
@@ -203,6 +207,7 @@ test('a gap in the stream is reported and repaired by resync', async () => {
   store.ensureBoard(0);
   await until(() => !!store.board(0), 'load');
   await service.submitGuesses(sessionId, [{ boardId: 0, guess: 'fuzzy' }]);
+  await service.submitGuesses(sessionId, [{ boardId: 1, guess: 'fuzzy' }]);
   const events = service.readEvents(sessionId, 2, 10).events!; // skips revision 2
   assert.equal(store.applyFrame({ sessionId, from: 3, to: events.at(-1)!.revision, events }), false);
   assert.equal(store.revision, 1, 'nothing after a gap is applied');
@@ -263,14 +268,18 @@ live(
     const { sessionId } = await server.service.createSession({ boardCount: 12_000, maxAttempts: 6 });
     const response = await new Promise<IncomingMessage>((done) => get(`${server.base}/sessions/${sessionId}/events?after=1`, done));
     response.pause();
-    for (const word of ['crane', 'slate', 'build', 'fuzzy', 'whomp', 'gawky']) {
+    // Large events (a whole session's guesses each) fill the socket; then many
+    // small ones wrap the log past the stalled reader's position.
+    for (const word of ['crane', 'slate', 'build']) {
       await server.service.submitGuesses(sessionId, everyBoard(12_000, word));
       await sleep(100);
     }
+    for (let id = 0; id < 3_000; id++) await server.service.submitGuesses(sessionId, [{ boardId: id, guess: 'fuzzy' }]);
     let text = '';
     response.setEncoding('utf8').on('data', (chunk: string) => (text += chunk));
     response.resume();
     await until(() => text.includes('event: resync'), 'resync notice', 10_000);
     response.destroy();
   },
+  { logCapacity: 2_000 },
 );
